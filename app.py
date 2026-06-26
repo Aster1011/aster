@@ -3,24 +3,21 @@ from __future__ import annotations
 import calendar
 import csv
 import html
-import io
 import os
 import re
-import shutil
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 from datetime import date, datetime, time, timedelta
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import uuid4
-import cgi
 
+from flask import Flask, Response, abort, request, send_file
 from openpyxl import load_workbook
 
 
 APP_DIR = Path(__file__).resolve().parent
 GENERATED_DIR = APP_DIR / "generated"
 UPLOAD_DIR = APP_DIR / "uploads"
+app = Flask(__name__)
 
 SHIFT_MAP = {
     "白": {"title": "白班", "periods": [(time(8, 0), time(11, 30)), (time(14, 0), time(17, 0))]},
@@ -227,7 +224,7 @@ def build_files(xlsx_path: Path, person: str, year: int, month: int, combine_per
     return ics_path, csv_path, event_count
 
 
-def page(body: str) -> bytes:
+def page(body: str) -> str:
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -258,7 +255,7 @@ a.button {{ display: inline-block; margin: 10px 10px 0 0; padding: 10px 14px; bo
 {body}
 </main>
 </body>
-</html>""".encode("utf-8")
+</html>"""
 
 
 FORM = """
@@ -287,62 +284,43 @@ FORM = """
 """
 
 
-class Handler(BaseHTTPRequestHandler):
-    def send_html(self, body: str, status: HTTPStatus = HTTPStatus.OK) -> None:
-        data = page(body)
-        self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+@app.get("/")
+def index():
+    return Response(page(FORM), mimetype="text/html")
 
-    def do_GET(self) -> None:
-        if self.path == "/":
-            self.send_html(FORM)
-            return
-        if self.path.startswith("/download/"):
-            name = unquote(self.path.removeprefix("/download/"))
-            file_path = (GENERATED_DIR / name).resolve()
-            if GENERATED_DIR.resolve() not in file_path.parents or not file_path.exists():
-                self.send_error(404)
-                return
-            content_type = "text/calendar; charset=utf-8" if file_path.suffix == ".ics" else "text/csv; charset=utf-8"
-            data = file_path.read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(data)))
-            fallback = "schedule" + file_path.suffix
-            encoded_name = quote(file_path.name)
-            self.send_header("Content-Disposition", f"attachment; filename={fallback}; filename*=UTF-8''{encoded_name}")
-            self.end_headers()
-            self.wfile.write(data)
-            return
-        self.send_error(404)
 
-    def do_POST(self) -> None:
-        if self.path != "/generate":
-            self.send_error(404)
-            return
-        try:
-            form = cgi.FieldStorage(fp=self.rfile, headers=self.headers, environ={
-                "REQUEST_METHOD": "POST",
-                "CONTENT_TYPE": self.headers.get("Content-Type", ""),
-            })
-            upload = form["schedule"]
-            person = form.getfirst("person", "").strip()
-            year = int(form.getfirst("year", "0"))
-            month = int(form.getfirst("month", "0"))
-            combine = form.getfirst("combine") == "1"
-            if not person:
-                raise ValueError("请填写姓名")
-            if not (1 <= month <= 12):
-                raise ValueError("月份需要在 1-12 之间")
-            UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-            upload_path = UPLOAD_DIR / f"{uuid4()}.xlsx"
-            with upload_path.open("wb") as f:
-                shutil.copyfileobj(upload.file, f)
-            ics_path, csv_path, count = build_files(upload_path, person, year, month, combine)
-            body = f"""
+@app.get("/download/<path:name>")
+def download(name: str):
+    file_path = (GENERATED_DIR / name).resolve()
+    if GENERATED_DIR.resolve() not in file_path.parents or not file_path.exists():
+        abort(404)
+    content_type = "text/calendar; charset=utf-8" if file_path.suffix == ".ics" else "text/csv; charset=utf-8"
+    response = send_file(file_path, mimetype=content_type, as_attachment=True, download_name=file_path.name)
+    fallback = "schedule" + file_path.suffix
+    encoded_name = quote(file_path.name)
+    response.headers["Content-Disposition"] = f"attachment; filename={fallback}; filename*=UTF-8''{encoded_name}"
+    return response
+
+
+@app.post("/generate")
+def generate():
+    try:
+        upload = request.files.get("schedule")
+        person = request.form.get("person", "").strip()
+        year = int(request.form.get("year", "0"))
+        month = int(request.form.get("month", "0"))
+        combine = request.form.get("combine") == "1"
+        if upload is None or upload.filename == "":
+            raise ValueError("请上传排班表")
+        if not person:
+            raise ValueError("请填写姓名")
+        if not (1 <= month <= 12):
+            raise ValueError("月份需要在 1-12 之间")
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        upload_path = UPLOAD_DIR / f"{uuid4()}.xlsx"
+        upload.save(upload_path)
+        ics_path, csv_path, count = build_files(upload_path, person, year, month, combine)
+        body = f"""
 <div class="result">
   <p>已生成 {count} 个日历事件。</p>
   <a class="button" href="/download/{html.escape(ics_path.name)}">下载 .ics 日历文件</a>
@@ -350,17 +328,15 @@ class Handler(BaseHTTPRequestHandler):
   <p class="muted">合并分段：{"是" if combine else "否"}</p>
 </div>
 """
-            self.send_html(body + FORM)
-        except Exception as exc:
-            self.send_html(f'<p class="error">{html.escape(str(exc))}</p>' + FORM, HTTPStatus.BAD_REQUEST)
+        return Response(page(body + FORM), mimetype="text/html")
+    except Exception as exc:
+        return Response(page(f'<p class="error">{html.escape(str(exc))}</p>' + FORM), status=400, mimetype="text/html")
 
 
 def main() -> None:
     port = int(os.environ.get("PORT", "8765"))
     host = os.environ.get("HOST", "127.0.0.1")
-    server = ThreadingHTTPServer((host, port), Handler)
-    print(f"排班转日历小程序已启动：http://{host}:{port}")
-    server.serve_forever()
+    app.run(host=host, port=port)
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ http://127.0.0.1:8765/
 部署到云平台时，启动命令使用：
 
 ```bash
-HOST=0.0.0.0 python app.py
+gunicorn app:app
 ```
 
 平台如果要求端口，会自动提供 `PORT` 环境变量；程序会自动读取。
