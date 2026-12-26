@@ -28,6 +28,8 @@ SHIFT_MAP = {
     "三": {"title": "三维", "periods": [(time(8, 0), time(11, 30)), (time(14, 0), time(17, 0))]},
     "胃": {"title": "胃肠", "periods": [(time(8, 0), time(11, 30)), (time(14, 0), time(17, 0))]},
     "胃肠": {"title": "胃肠", "periods": [(time(8, 0), time(11, 30)), (time(14, 0), time(17, 0))]},
+    "夜": {"title": "大夜", "periods": [(time(17, 0), time(8, 0))]},
+    "大夜": {"title": "大夜", "periods": [(time(17, 0), time(8, 0))]},
 }
 
 
@@ -70,40 +72,44 @@ def fmt_date(d: date) -> str:
 
 
 def fmt_periods(periods) -> str:
-    return "，".join(f"{start.strftime('%H:%M')}-{end.strftime('%H:%M')}" for start, end in periods)
+    return "，".join(
+        f"{start:%H:%M}-{'次日' if end <= start else ''}{end:%H:%M}"
+        for start, end in periods
+    )
 
 
 def event_title(code: str, is_red: bool) -> str:
     title = SHIFT_MAP.get(code, {}).get("title", code)
-    if code == "北" and is_red:
-        return "江北（红）"
+    if is_red:
+        return ("普" if code == "普" else title) + "（红）"
     return title
 
 
-def find_person_row(ws, person: str) -> int:
+def find_person_row(ws, person: str, name_col: int) -> int:
     for row in range(1, ws.max_row + 1):
-        value = ws.cell(row, 1).value
+        value = ws.cell(row, name_col).value
         if isinstance(value, str) and value.strip().startswith(person):
             return row
-    raise ValueError(f"没有在 A 列找到姓名：{person}")
+    raise ValueError(f"没有在姓名列找到：{person}")
 
 
 def read_schedule(xlsx_path: Path, person: str, year: int, month: int) -> list[dict]:
     wb = load_workbook(xlsx_path, data_only=True)
     ws = wb.active
-    person_row = find_person_row(ws, person)
+    name_col, date_row = (4, 2) if ws["D2"].value == "姓名" else (1, 1)
+    person_row = find_person_row(ws, person, name_col)
     days = calendar.monthrange(year, month)[1]
     rows = []
     for day in range(1, days + 1):
-        col = day + 1
+        col = day + name_col
         cell = ws.cell(person_row, col)
         code = cell.value
         if isinstance(code, str):
             code = code.strip()
         rows.append({
             "date": date(year, month, day),
-            "weekday": ws.cell(2, col).value,
-            "source_header": ws.cell(1, col).value,
+            "weekday": ws.cell(date_row + 1, col).value,
+            "source_header": ws.cell(date_row, col).value,
             "code": code or "",
             "is_red": is_red_font(cell),
         })
@@ -134,11 +140,11 @@ def build_files(xlsx_path: Path, person: str, year: int, month: int, combine_per
                 elif shift:
                     periods = shift["periods"]
                     actual = fmt_periods(periods)
-                    span = f"{periods[0][0].strftime('%H:%M')}-{periods[-1][1].strftime('%H:%M')}" if combine_periods else actual
+                    span = fmt_periods([(periods[0][0], periods[-1][1])]) if combine_periods else actual
                 else:
                     note = "未知班次"
                 if item["is_red"]:
-                    note = "红字"
+                    note = "红字" if not note else note + "，红字"
             writer.writerow({
                 "日期": item["date"].isoformat(),
                 "星期": item["weekday"],
@@ -265,7 +271,7 @@ FORM = """
       <input type="file" name="schedule" accept=".xlsx" required>
     </label>
     <label>姓名
-      <input type="text" name="person" value="张洋琪琪" required>
+      <input type="text" name="person" required>
     </label>
     <label>年份
       <input type="number" name="year" value="2026" min="2000" max="2100" required>
@@ -279,7 +285,7 @@ FORM = """
     合并分段班次为一个日历事件
   </label>
   <button type="submit">生成日历文件</button>
-  <p class="muted">已内置：白班/江北/普放/三维/胃肠 08:00-11:30、14:00-17:00；中班 11:30-14:00、17:00-21:30；科研班全天。红字“北”会生成江北（红）。</p>
+  <p class="muted">已内置：白班/江北/普放/三维/胃肠 08:00-11:30、14:00-17:00；中班 11:30-14:00、17:00-21:30；科研班全天。红字班次加注（红）。</p>
 </form>
 """
 
